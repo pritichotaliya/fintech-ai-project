@@ -3,256 +3,231 @@ import re
 import textwrap
 
 import matplotlib
-
 matplotlib.use("Agg")
+import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 import streamlit as st
-from matplotlib.ticker import FuncFormatter
-
-GREEN, RED, GREY, CHARCOAL = "#2e7d32", "#c62828", "#90a4ae", "#1e293b"
-NOTE = "For information only. This is not investment advice."
 
 
-def summary_lines(md):
-    """Summary text -> list of (level, text) without markdown marks."""
-    out = []
-    for raw in md.split("\n"):
-        if not raw.strip():
+def _fig_to_png(fig_fn) -> bytes:
+    fig = fig_fn()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def download_button(spec: dict | None, key: str) -> None:
+    """Render a Download menu offering PNG chart/report and CSV table exports."""
+    if spec is None:
+        return
+
+    name = spec["name"]
+    frame = spec.get("frame")
+    fig_fn = spec.get("fig")
+
+    with st.popover("Download", use_container_width=True):
+        if fig_fn is not None:
+            st.download_button(
+                "Download PNG",
+                data=_fig_to_png(fig_fn),
+                file_name=f"{name}.png",
+                mime="image/png",
+                key=f"{key}_png",
+                use_container_width=True,
+            )
+        if frame is not None and not frame.empty:
+            st.download_button(
+                "Download CSV",
+                data=frame.to_csv(index=False).encode("utf-8"),
+                file_name=f"{name}.csv",
+                mime="text/csv",
+                key=f"{key}_csv",
+                use_container_width=True,
+            )
+
+
+def title_row(heading: str, spec: dict | None, key: str, kind: str = "section") -> None:
+    """Render a heading aligned with a right-side Download button."""
+    left, right = st.columns([6, 1.3], vertical_alignment="center")
+    with left:
+        if kind == "sub":
+            st.markdown(f"#### {heading}")
+        else:
+            st.subheader(heading)
+    with right:
+        download_button(spec, key)
+
+
+def summary_lines(summary_md: str) -> list[tuple[str, str]]:
+    """Convert Markdown summary text into clean (kind, line) tuples."""
+    lines = []
+    for raw in summary_md.splitlines():
+        line = raw.strip()
+        if not line:
             continue
-        level = 2 if raw.startswith("    - ") else 1
-        out.append((level, re.sub(r"^-\s+", "", raw.strip()).replace("**", "")))
-    return out
+        kind = "bullet" if line.startswith(("- ", "* ")) else "text"
+        if kind == "bullet":
+            line = line[2:].strip()
+        clean = re.sub(r"\*\*(.*?)\*\*", r"\1", line)
+        lines.append((kind, clean))
+    return lines
 
 
-def price_frame(df, start, end):
+def price_frame(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    """Prepare price and moving averages for matplotlib export."""
     d = df.sort_values("date").copy()
-    d["20-day average"] = d["close"].rolling(20).mean()
-    d["50-day average"] = d["close"].rolling(50).mean()
-    d = d.rename(columns={"close": "Price"})
-    return d[(d["date"] >= start) & (d["date"] <= end)]
+    d["date"] = pd.to_datetime(d["date"])
+    d["sma20"] = d["close"].rolling(20).mean()
+    d["sma50"] = d["close"].rolling(50).mean()
+    return d[(d["date"] >= start) & (d["date"] <= end)][
+        ["date", "close", "sma20", "sma50"]
+    ].reset_index(drop=True)
 
 
-def _finish(fig):
+def fig_text(title: str, sum_lines: list[tuple[str, str]]):
+    wrapped = []
+    for kind, text in sum_lines:
+        prefix = "• " if kind == "bullet" else ""
+        chunks = textwrap.wrap(prefix + text, width=92, subsequent_indent="  " if kind == "bullet" else "")
+        wrapped.extend(chunks)
+        wrapped.append("")
+
+    fig_h = max(3.5, 1.4 + 0.28 * len(wrapped))
+    fig, ax = plt.subplots(figsize=(10, fig_h))
+    ax.axis("off")
+    ax.text(0.01, 0.96, title, fontsize=13, fontweight="bold", va="top", color="#0f172a")
+    ax.text(0.01, 0.86, "\n".join(wrapped), fontsize=10.5, va="top", color="#1e293b", linespacing=1.45)
+    fig.tight_layout()
+    return fig
+
+
+def fig_price(pframe: pd.DataFrame, title: str):
+    fig, ax = plt.subplots(figsize=(10, 4.5))
+    ax.plot(pframe["date"], pframe["close"], label="Close", color="#1d4ed8", linewidth=1.8)
+    if pframe["sma20"].notna().any():
+        ax.plot(pframe["date"], pframe["sma20"], label="20-day avg", color="#f59e0b", linewidth=1.3)
+    if pframe["sma50"].notna().any():
+        ax.plot(pframe["date"], pframe["sma50"], label="50-day avg", color="#10b981", linewidth=1.3)
+    ax.set_title(title, fontsize=12, fontweight="bold")
+    ax.set_ylabel("Price (₹)")
+    ax.grid(alpha=0.25)
+    ax.legend(loc="upper left")
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
     fig.autofmt_xdate()
     fig.tight_layout()
     return fig
 
 
-def fig_price(d, title):
-    fig, ax = plt.subplots(figsize=(11, 5))
-    fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-    ax.plot(d["date"], d["Price"], color=RED, linewidth=1.4, label="Price")
-    ax.plot(d["date"], d["20-day average"], color=CHARCOAL, linewidth=1.2, label="20-day average")
-    ax.plot(d["date"], d["50-day average"], color=GREY, linewidth=1.2, label="50-day average")
-    ax.set_title(title, loc="left", fontsize=14, fontweight="bold", color="black")
-    ax.set_ylabel("Price (₹)", color="black")
-    ax.grid(alpha=0.25)
-    ax.legend(frameon=False)
-    return _finish(fig)
-
-
-def fig_returns(rf, freq, title):
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-    width = {"Daily": 0.8, "Weekly": 4, "Monthly": 20}[freq]
-    colors = [GREEN if v > 0 else RED for v in rf["ret"]]
+def fig_returns(rf: pd.DataFrame, freq: str, title: str):
+    fig, ax = plt.subplots(figsize=(10, 4.2))
+    colors = np.where(rf["ret"] >= 0, "#16a34a", "#dc2626")
+    width = 18 if freq == "Monthly" else (4 if freq == "Weekly" else 1)
     ax.bar(rf["date"], rf["ret"], color=colors, width=width)
-    ax.axhline(0, color="#555555", linewidth=0.8)
-    ax.set_title(title, loc="left", fontsize=14, fontweight="bold", color="black")
-    ax.set_ylabel("Return (%)", color="black")
-    ax.grid(alpha=0.25, axis="y")
-    return _finish(fig)
-
-
-def fig_area(x, y, title, ylabel):
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-    ax.fill_between(x, y, 0, color=CHARCOAL, alpha=0.85)
-    ax.set_title(title, loc="left", fontsize=14, fontweight="bold", color="black")
-    ax.set_ylabel(ylabel, color="black")
-    ax.grid(alpha=0.25)
-    return _finish(fig)
-
-
-def fig_line(x, y, title, ylabel):
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-    ax.plot(x, y, color=CHARCOAL, linewidth=1.6)
-    ax.set_title(title, loc="left", fontsize=14, fontweight="bold", color="black")
-    ax.set_ylabel(ylabel, color="black")
-    ax.grid(alpha=0.25)
-    return _finish(fig)
-
-
-def fig_hist(centers, counts, title):
-    fig, ax = plt.subplots(figsize=(11, 4.5))
-    fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-    ax.bar(centers, counts, width=(centers[1] - centers[0]) * 0.85, color=CHARCOAL)
-    ax.set_title(title, loc="left", fontsize=14, fontweight="bold", color="black")
-    ax.set_xlabel("Daily move (%)", color="black")
-    ax.set_ylabel("Number of days", color="black")
-    ax.grid(alpha=0.25, axis="y")
+    ax.axhline(0, color="#64748b", linewidth=0.8)
+    ax.set_title(title, fontsize=12, fontweight="bold")
+    ax.set_ylabel(f"{freq} return (%)")
+    ax.grid(axis="y", alpha=0.25)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
+    fig.autofmt_xdate()
     fig.tight_layout()
     return fig
 
 
-def fig_unusual(d, title):
-    fig, (a1, a2) = plt.subplots(
-        2, 1, figsize=(11, 7), sharex=True, gridspec_kw={"height_ratios": [3, 2]}
-    )
-    fig.patch.set_facecolor("white")
-    a1.set_facecolor("white")
-    a2.set_facecolor("white")
-    a1.plot(d["date"], d["close"], color=CHARCOAL, linewidth=1.3)
-    hits = d[d["unusual"]]
+def fig_area(dates, values, title: str, ylabel: str):
+    fig, ax = plt.subplots(figsize=(10, 4.0))
+    ax.fill_between(dates, values, 0, color="#ef4444", alpha=0.25)
+    ax.plot(dates, values, color="#dc2626", linewidth=1.4)
+    ax.set_title(title, fontsize=12, fontweight="bold")
+    ax.set_ylabel(ylabel)
+    ax.grid(alpha=0.25)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    return fig
+
+
+def fig_line(dates, values, title: str, ylabel: str):
+    fig, ax = plt.subplots(figsize=(10, 4.0))
+    ax.plot(dates, values, color="#2563eb", linewidth=1.6)
+    ax.set_title(title, fontsize=12, fontweight="bold")
+    ax.set_ylabel(ylabel)
+    ax.grid(alpha=0.25)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    return fig
+
+
+def fig_hist(centers, counts, title: str):
+    fig, ax = plt.subplots(figsize=(10, 4.0))
+    width = (centers[1] - centers[0]) * 0.85 if len(centers) > 1 else 0.5
+    ax.bar(centers, counts, width=width, color="#3b82f6", edgecolor="white")
+    ax.set_title(title, fontsize=12, fontweight="bold")
+    ax.set_xlabel("Daily move (%)")
+    ax.set_ylabel("Number of days")
+    ax.grid(axis="y", alpha=0.25)
+    fig.tight_layout()
+    return fig
+
+
+def fig_unusual(fxw: pd.DataFrame, title: str):
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 6.2), sharex=True, gridspec_kw={"height_ratios": [2, 1]})
+    ax1.plot(fxw["date"], fxw["close"], color="#2563eb", linewidth=1.6, label="Close")
+    hits = fxw[fxw["unusual"]]
     if not hits.empty:
-        a1.scatter(hits["date"], hits["close"], color=RED, s=35, zorder=3, label="Unusual day")
-        a1.legend(frameon=False)
-    a1.set_title(title, loc="left", fontsize=14, fontweight="bold", color="black")
-    a1.set_ylabel("Price (₹)", color="black")
-    a1.grid(alpha=0.25)
-    colors = [RED if f == 1 else GREY for f in d["flag"]]
-    a2.bar(d["date"], d["volume"], color=colors, width=0.8)
-    a2.set_ylabel("Shares traded", color="black")
-    a2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
-    a2.grid(alpha=0.25, axis="y")
-    return _finish(fig)
+        ax1.scatter(hits["date"], hits["close"], color="#dc2626", s=36, zorder=5, label="Unusual day")
+    ax1.set_title(title, fontsize=12, fontweight="bold")
+    ax1.set_ylabel("Close (₹)")
+    ax1.legend(loc="upper left")
+    ax1.grid(alpha=0.25)
 
-
-def fig_text(title, lines):
-    wrapped = []
-    for level, text in lines:
-        indent = "      " if level == 2 else ""
-        bullet = "•  " if level == 1 else "–  "
-        parts = textwrap.wrap(
-            text, 105, initial_indent=indent + bullet, subsequent_indent=indent + "   "
-        )
-        wrapped.extend(parts or [indent + bullet])
-    line_h = 0.26
-    fig_h = 1.4 + line_h * len(wrapped)
-    fig = plt.figure(figsize=(11, fig_h))
-    fig.patch.set_facecolor("white")
-    fig.text(0.03, 1 - 0.5 / fig_h, title, fontsize=14, fontweight="bold", va="center", color="black")
-    y = 1 - 1.0 / fig_h
-    for ln in wrapped:
-        fig.text(0.03, y, ln, fontsize=10, va="top", color="black")
-        y -= line_h / fig_h
+    vol_colors = np.where(fxw["unusual"], "#dc2626", "#94a3b8")
+    ax2.bar(fxw["date"], fxw["volume"], color=vol_colors)
+    ax2.set_ylabel("Shares traded")
+    ax2.grid(axis="y", alpha=0.25)
+    ax2.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
+    fig.autofmt_xdate()
+    fig.tight_layout()
     return fig
 
 
-def fig_table(title, frame, fracs=None, max_rows=60):
-    if frame is None or frame.empty:
-        return fig_text(title, [(1, "No data in this period.")])
-    if len(frame) > max_rows:
-        frame = frame.head(max_rows)
-        title = f"{title} (first {max_rows} rows; use CSV for all)"
-
-    ncol = len(frame.columns)
-    if fracs is None:
-        fracs = {2: [0.5, 0.5], 3: [0.28, 0.24, 0.48], 4: [0.4, 0.2, 0.2, 0.2]}.get(
-            ncol, [1 / ncol] * ncol
-        )
-    table_w = 10.6
-    cells = []
-    for _, row in frame.iterrows():
-        cells.append(
-            [
-                "\n".join(textwrap.wrap(str(v), max(8, int(table_w * f * 13)))) or str(v)
-                for v, f in zip(row, fracs)
-            ]
-        )
-
-    line_h, pad, header_h = 0.19, 0.14, 0.36
-    row_h = [max(c.count("\n") + 1 for c in r) * line_h + pad for r in cells]
-    axes_h = header_h + sum(row_h)
-    top, bottom = 0.8, 0.5
-    fig_h = axes_h + top + bottom
-
-    fig = plt.figure(figsize=(11, fig_h))
-    fig.patch.set_facecolor("white")
-    fig.text(0.02, 1 - 0.4 / fig_h, title, fontsize=14, fontweight="bold", va="center", color="black")
-    ax = fig.add_axes([0.02, bottom / fig_h, 0.96, axes_h / fig_h])
+def fig_table(title: str, tbl_df: pd.DataFrame, col_widths: list[float] | None = None):
+    n_rows, n_cols = tbl_df.shape
+    fig_h = max(3.0, 1.1 + 0.36 * (n_rows + 1))
+    fig, ax = plt.subplots(figsize=(11, fig_h))
     ax.axis("off")
-    tbl = ax.table(
-        cellText=cells,
-        colLabels=list(frame.columns),
+    ax.set_title(title, fontsize=12, fontweight="bold", pad=12, loc="left")
+
+    widths = col_widths if (col_widths and len(col_widths) == n_cols) else [1.0 / max(n_cols, 1)] * n_cols
+    cell_text = []
+    for _, row in tbl_df.iterrows():
+        cell_text.append([
+            "\n".join(textwrap.wrap(str(val), width=max(16, int(w * 110))))
+            for val, w in zip(row.values, widths)
+        ])
+
+    table = ax.table(
+        cellText=cell_text,
+        colLabels=[str(c) for c in tbl_df.columns],
+        colWidths=widths,
+        loc="center",
         cellLoc="left",
-        colWidths=fracs,
-        bbox=[0, 0, 1, 1],
     )
-    tbl.auto_set_font_size(False)
-    tbl.set_fontsize(9)
-    for (r, c), cell in tbl.get_celld().items():
-        cell.set_height(header_h if r == 0 else row_h[r - 1])
-        cell.set_edgecolor("#d0d4da")
-        cell.PAD = 0.03
+    table.auto_set_font_size(False)
+    table.set_fontsize(8.5)
+    table.scale(1.0, 1.35)
+
+    for (r, c), cell in table.get_celld().items():
+        cell.set_edgecolor("#cbd5e1")
         if r == 0:
-            cell.set_facecolor(CHARCOAL)
-            cell.get_text().set_color("white")
-            cell.get_text().set_fontweight("bold")
-        elif r % 2 == 0:
-            cell.set_facecolor("#f8fafc")
+            cell.set_facecolor("#e2e8f0")
+            cell.set_text_props(weight="bold", color="#0f172a")
         else:
-            cell.set_facecolor("white")
+            cell.set_facecolor("#f8fafc" if r % 2 == 0 else "white")
+
+    fig.tight_layout()
     return fig
-
-
-def fig_bytes(fig, fmt):
-    fig.text(0.02, -0.03, NOTE, fontsize=8, color="#475569")
-    buf = io.BytesIO()
-    if fmt == "PNG":
-        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor="white")
-    else:
-        fig.savefig(buf, format="pdf", bbox_inches="tight", facecolor="white")
-    plt.close(fig)
-    return buf.getvalue()
-
-
-@st.dialog("Download")
-def download_dialog(spec):
-    st.markdown(f"**{spec['title']}**")
-    choice = st.radio("Choose a format", ["CSV", "PDF", "PNG"], horizontal=True)
-    try:
-        if choice == "CSV":
-            data = spec["frame"].to_csv(index=False).encode("utf-8-sig")
-            mime, ext = "text/csv", "csv"
-        elif choice == "PDF":
-            data = fig_bytes(spec["fig"](), "PDF")
-            mime, ext = "application/pdf", "pdf"
-        else:
-            data = fig_bytes(spec["fig"](), "PNG")
-            mime, ext = "image/png", "png"
-    except Exception as e:
-        st.error("Could not create this file.")
-        st.caption(str(e))
-        return
-    clicked = st.download_button(
-        f"Download {choice}", data, file_name=f"{spec['name']}.{ext}", mime=mime
-    )
-    if clicked:
-        st.rerun()
-
-
-def download_button(spec, key):
-    """Icon-only download button with no DL text."""
-    if spec is None:
-        return
-    if st.button("\u00a0", key=key, help=f"Download {spec['title']}"):
-        download_dialog(spec)
-
-
-def title_row(title, spec, key, kind="section"):
-    """A heading on the left and its icon-only Download button on the right."""
-    left, right = st.columns([6, 1.3], vertical_alignment="center")
-    with left:
-        if kind == "section":
-            st.subheader(title)
-        else:
-            st.markdown(f"**{title}**")
-    with right:
-        download_button(spec, key)
