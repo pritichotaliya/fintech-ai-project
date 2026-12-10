@@ -1,0 +1,6 @@
+{
+  "test_acc": 49.7,
+  "baseline_acc": 50.0,
+  "edge_pts": -0.3,
+  "cutoff_date": "27-May-2026"
+}
